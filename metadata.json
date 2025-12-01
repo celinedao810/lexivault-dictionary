@@ -1,0 +1,7 @@
+{
+  "name": "LexiVault Dictionary",
+  "description": "A personal word management app powered by Gemini AI. Search, listen, and build your vocabulary notebook.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
