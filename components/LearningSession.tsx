@@ -38,9 +38,16 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
   
   // Step D: Speaking State
   const [isRecording, setIsRecording] = useState(false);
+  const [audioLevel, setAudioLevel] = useState<number>(0);
   const [speakingResult, setSpeakingResult] = useState<{transcription: string, feedback: string, improved: string, isCorrect: boolean} | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const animationFrameRef = useRef<number | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const recordingStartTimeRef = useRef<number>(0);
+  const maxAudioLevelRef = useRef<number>(0);
 
   // Batch Review State
   const [matchPairs, setMatchPairs] = useState<{id: string, word: string, def: string, matched: boolean}[]>([]);
@@ -49,13 +56,62 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
 
   const currentWord = words[currentWordIdx];
 
+  // Cleanup function for media stream
+  const cleanupMediaStream = () => {
+    if (animationFrameRef.current) {
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+    if (audioContextRef.current) {
+      audioContextRef.current.close();
+      audioContextRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach(track => track.stop());
+      mediaStreamRef.current = null;
+    }
+    setAudioLevel(0);
+  };
+
+  // Monitor audio levels while recording
+  const monitorAudioLevel = () => {
+    if (!analyserRef.current) return;
+
+    const bufferLength = analyserRef.current.fftSize;
+    const dataArray = new Uint8Array(bufferLength);
+    analyserRef.current.getByteTimeDomainData(dataArray);
+
+    // Calculate RMS (Root Mean Square) for accurate volume
+    let sum = 0;
+    for (let i = 0; i < bufferLength; i++) {
+      const normalized = (dataArray[i] - 128) / 128; // Convert to -1 to 1 range
+      sum += normalized * normalized;
+    }
+    const rms = Math.sqrt(sum / bufferLength);
+    const normalizedLevel = Math.min(100, rms * 300); // Scale up for visibility
+
+    // Debug: Log audio levels periodically
+    if (Math.random() < 0.05) { // Log ~5% of the time to avoid console spam
+      console.log('Audio level - RMS:', rms.toFixed(3), 'Normalized:', normalizedLevel.toFixed(1));
+    }
+
+    setAudioLevel(normalizedLevel);
+
+    // Track maximum level
+    if (normalizedLevel > maxAudioLevelRef.current) {
+      maxAudioLevelRef.current = normalizedLevel;
+    }
+
+    animationFrameRef.current = requestAnimationFrame(monitorAudioLevel);
+  };
+
   // Initialize Word Content
   useEffect(() => {
     if (step === 'summary') {
       initializeMatchingGame();
       return;
     }
-    
+
     // Reset step state when word changes or step changes
     setIsStepComplete(false);
 
@@ -63,6 +119,21 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
       loadWordMaterial();
     }
   }, [currentWordIdx, step]);
+
+  // Cleanup media stream on unmount or when leaving speaking step
+  useEffect(() => {
+    return () => {
+      cleanupMediaStream();
+    };
+  }, []);
+
+  useEffect(() => {
+    // Clean up media stream when leaving speaking step
+    if (step !== 'speaking') {
+      cleanupMediaStream();
+      setSpeakingResult(null);
+    }
+  }, [step]);
 
   const loadWordMaterial = async () => {
     setLoading(true);
@@ -73,21 +144,32 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
     setIsStepComplete(false);
     
     try {
-      // Parallel fetch for speed
-      const [mat, imgBase64] = await Promise.all([
-        generateLearningMaterials(currentWord.word, userLevel, currentWord.language || 'EN'),
-        generateWordImage(currentWord.word)
-      ]);
-      
-      const fullMaterial = { ...mat, imageBase64: imgBase64 };
+      // Get learning materials first
+      const mat = await generateLearningMaterials(currentWord.word, userLevel, currentWord.language || 'EN');
+
+      // Try to generate image, but don't fail if it doesn't work
+      let imgBase64: string | undefined = undefined;
+      try {
+        imgBase64 = await generateWordImage(currentWord.word);
+      } catch (imgError) {
+        console.error('Image generation failed, continuing without image:', imgError);
+      }
+
+      const fullMaterial = {
+        ...mat,
+        imageBase64: imgBase64
+      };
       setMaterial(fullMaterial);
-      
-      // Prep MCQ
-      const opts = [...mat.distractors, currentWord.word].sort(() => Math.random() - 0.5);
+
+      // Prep MCQ - normalize all to lowercase for consistency
+      const opts = [
+        ...mat.distractors.map((d: string) => d.toLowerCase()),
+        currentWord.word.toLowerCase()
+      ].sort(() => Math.random() - 0.5);
       setMcqOptions(opts);
 
     } catch (e) {
-      console.error(e);
+      console.error('Error loading word material:', e);
       // Fallback if AI fails
       setMaterial({
         distractors: ["Error", "Loading", "Data"],
@@ -138,14 +220,14 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
   const handleMcqSelect = (opt: string) => {
     if (isStepComplete) return; // Prevent changing after correct
     setSelectedMcq(opt);
-    if (opt === currentWord.word) {
+    if (opt === currentWord.word.toLowerCase()) {
       setIsStepComplete(true);
     }
   };
 
   const handleGapFillSelect = (opt: string) => {
     if (isStepComplete) return;
-    if (opt === currentWord.word) {
+    if (opt === currentWord.word.toLowerCase()) {
       // Show success and translation
       setShowGapFillSuccess(true);
       setIsStepComplete(true);
@@ -186,50 +268,206 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
     }
   };
 
+  // Test if audio blob is valid by trying to play it
+  const testAudioPlayback = async (blob: Blob): Promise<void> => {
+    return new Promise((resolve, reject) => {
+      const audio = new Audio();
+      const url = URL.createObjectURL(blob);
+
+      audio.oncanplaythrough = () => {
+        URL.revokeObjectURL(url);
+        resolve();
+      };
+
+      audio.onerror = (e) => {
+        URL.revokeObjectURL(url);
+        reject(new Error('Audio format invalid or corrupted'));
+      };
+
+      audio.src = url;
+
+      // Timeout after 2 seconds
+      setTimeout(() => {
+        URL.revokeObjectURL(url);
+        reject(new Error('Audio test timeout'));
+      }, 2000);
+    });
+  };
+
   // Recording Logic
   const getSupportedMimeType = () => {
-    if (MediaRecorder.isTypeSupported('audio/webm')) return 'audio/webm';
-    if (MediaRecorder.isTypeSupported('audio/mp4')) return 'audio/mp4';
-    if (MediaRecorder.isTypeSupported('audio/ogg')) return 'audio/ogg';
-    return ''; // Let browser decide default
+    // Prefer audio/webm for Gemini compatibility
+    const formats = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/ogg;codecs=opus',
+      'audio/mp4',
+      'audio/ogg'
+    ];
+
+    for (const format of formats) {
+      if (MediaRecorder.isTypeSupported(format)) {
+        console.log('Selected audio format:', format);
+        return format;
+      }
+    }
+    console.warn('No preferred format supported, using default');
+    return 'audio/webm'; // Fallback
   };
 
   const startRecording = async () => {
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Clean up any existing stream first
+      cleanupMediaStream();
+
+      // Request high quality audio for better transcription
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          sampleRate: 48000
+        }
+      });
+      mediaStreamRef.current = stream;
+
       const mimeType = getSupportedMimeType();
-      const options = mimeType ? { mimeType } : undefined;
+      const options = mimeType ? {
+        mimeType,
+        audioBitsPerSecond: 128000 // Higher bitrate for better quality
+      } : {
+        audioBitsPerSecond: 128000
+      };
       const recorder = new MediaRecorder(stream, options);
-      
+
       mediaRecorderRef.current = recorder;
       chunksRef.current = [];
-      
+
+      // Set up audio level monitoring
+      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+      const audioContext = new AudioContextClass();
+      audioContextRef.current = audioContext;
+
+      const source = audioContext.createMediaStreamSource(stream);
+      const analyser = audioContext.createAnalyser();
+      analyser.fftSize = 2048; // Larger FFT for more accurate analysis
+      analyser.smoothingTimeConstant = 0.8;
+      analyserRef.current = analyser;
+
+      source.connect(analyser);
+
+      console.log('Audio context initialized:', {
+        state: audioContext.state,
+        sampleRate: audioContext.sampleRate,
+        fftSize: analyser.fftSize
+      });
+
+      // Resume audio context if suspended (required for some browsers)
+      if (audioContext.state === 'suspended') {
+        audioContext.resume().then(() => {
+          console.log('Audio context resumed');
+          monitorAudioLevel();
+        });
+      } else {
+        monitorAudioLevel();
+      }
+
       recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunksRef.current.push(e.data);
+        if (e.data.size > 0) {
+          console.log('Audio chunk received:', e.data.size, 'bytes');
+          chunksRef.current.push(e.data);
+        }
       };
 
       recorder.onstop = async () => {
-        const finalMimeType = recorder.mimeType || mimeType || 'audio/webm'; 
+        const duration = Date.now() - recordingStartTimeRef.current;
+        console.log('Recording stopped, duration:', duration, 'ms, total chunks:', chunksRef.current.length);
+
+        // Clean up the media stream
+        cleanupMediaStream();
+
+        // Check minimum duration (at least 500ms)
+        if (duration < 500) {
+          alert("Recording too short. Please speak for at least 1 second.");
+          return;
+        }
+
+        const finalMimeType = recorder.mimeType || mimeType || 'audio/webm';
         const blob = new Blob(chunksRef.current, { type: finalMimeType });
+        console.log('Created audio blob:', blob.size, 'bytes, type:', blob.type);
+
+        if (blob.size === 0) {
+          alert("No audio was recorded. Please try again.");
+          return;
+        }
+
+        // Minimum size check (at least 1KB for valid audio)
+        if (blob.size < 1000) {
+          alert("Recording is too short or empty. Please speak louder and longer.");
+          return;
+        }
+
+        // Check if we detected any meaningful audio during recording
+        const maxLevel = maxAudioLevelRef.current;
+        console.log('Max audio level during recording:', maxLevel);
+
+        if (maxLevel < 3) {
+          alert("Very low or no audio detected. Please:\n1. Check if your microphone is working\n2. Speak much louder\n3. Hold the microphone closer\n4. Ensure microphone is not muted in system settings\n\nTry testing your mic in system settings first.");
+          return;
+        }
+
+        if (maxLevel < 10) {
+          console.warn('Low audio levels detected (max: ' + maxLevel.toFixed(1) + '), but continuing...');
+        } else {
+          console.log('Good audio levels detected (max: ' + maxLevel.toFixed(1) + ')');
+        }
+
         setLoading(true);
         try {
-          const result = await evaluateSpeaking(blob, currentWord.word, currentWord.language || 'EN', finalMimeType);
+          // Test playback locally first to verify audio is valid
+          try {
+            await testAudioPlayback(blob);
+            console.log('Audio playback test successful');
+          } catch (playbackError) {
+            console.warn('Audio playback test failed:', playbackError);
+            // Continue anyway, maybe it's just a playback issue
+          }
+
+          // Extract base mime type without codecs for Gemini API
+          const baseMimeType = finalMimeType.split(';')[0];
+          console.log('Sending to Gemini with mime type:', baseMimeType);
+
+          const result = await evaluateSpeaking(blob, currentWord.word, currentWord.language || 'EN', baseMimeType);
+          console.log('Gemini result:', result);
+
+          // Check if speech was detected
+          if (result.transcription === '[No speech detected]' || result.transcription.includes('No speech')) {
+            alert("No speech was detected in your recording. Please:\n1. Speak clearly and loudly\n2. Hold the microphone closer\n3. Ensure your browser has microphone permission\n4. Check your microphone is not muted");
+            return;
+          }
+
           setSpeakingResult(result);
           // Allow manual continue after speaking result is back
           // Note: Speaking step doesn't force "Correct" to continue, just completion of the task.
-          setIsStepComplete(true); 
+          setIsStepComplete(true);
         } catch (e) {
-          console.error(e);
+          console.error('Evaluation error:', e);
+          const errorMessage = e instanceof Error ? e.message : 'Unknown error';
+          alert(`Recording evaluation failed: ${errorMessage}\n\nPlease ensure you spoke clearly and try again.`);
         } finally {
           setLoading(false);
         }
       };
-      
-      recorder.start();
+
+      recordingStartTimeRef.current = Date.now();
+      maxAudioLevelRef.current = 0; // Reset max audio level
+      recorder.start(100); // Request data every 100ms
       setIsRecording(true);
+      console.log('Recording started with mime type:', recorder.mimeType);
     } catch (e) {
       console.error("Mic error", e);
-      alert("Could not access microphone. Please allow permissions in the prompt above.");
+      cleanupMediaStream();
+      alert("Could not access microphone. Please allow permissions and try again.");
     }
   };
 
@@ -334,10 +572,15 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
           <div className="w-full max-w-lg mx-auto text-center space-y-6 animate-in fade-in slide-in-from-bottom-4">
             <h2 className="text-2xl font-serif font-bold text-white mb-2">What is this?</h2>
             {material.imageBase64 ? (
-               <img 
-                 src={`data:image/png;base64,${material.imageBase64}`} 
-                 alt="Quiz" 
+               <img
+                 src={material.imageBase64}
+                 alt="Visual representation"
                  className="w-48 h-48 mx-auto rounded-xl object-cover shadow-lg border-2 border-slate-700"
+                 onError={(e) => {
+                   // If image fails to load, show placeholder
+                   console.error('Image failed to load');
+                   e.currentTarget.style.display = 'none';
+                 }}
                />
             ) : (
                 <div className="w-48 h-48 mx-auto rounded-xl bg-slate-800 flex items-center justify-center border-2 border-slate-700">
@@ -348,7 +591,7 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
             <div className="grid grid-cols-2 gap-3 mt-6">
               {mcqOptions.map((opt, i) => {
                 const isSelected = selectedMcq === opt;
-                const isCorrect = opt === currentWord.word;
+                const isCorrect = opt === currentWord.word.toLowerCase();
                 let btnClass = 'bg-slate-800 hover:bg-slate-700 text-slate-200';
                 
                 if (isStepComplete && isCorrect) btnClass = 'bg-green-600 text-white';
@@ -389,8 +632,8 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
                      <React.Fragment key={i}>
                        {part}
                        {i < parts.length - 1 && (
-                         <span className={`inline-block border-b-2 mx-2 font-bold min-w-[6rem] text-center ${showGapFillSuccess ? 'border-green-500' : 'border-indigo-500'}`}>
-                           ______
+                         <span className={`inline-block mx-2 font-bold min-w-[6rem] text-center ${showGapFillSuccess ? 'text-green-400' : ''}`}>
+                           {showGapFillSuccess ? matches[i] : '______'}
                          </span>
                        )}
                      </React.Fragment>
@@ -413,8 +656,8 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
                     disabled={isStepComplete}
                     onClick={() => handleGapFillSelect(opt)}
                     className={`p-3 rounded-lg font-medium transition-all ${
-                        showGapFillSuccess && opt === currentWord.word 
-                        ? 'bg-green-600 text-white' 
+                        showGapFillSuccess && opt === currentWord.word.toLowerCase()
+                        ? 'bg-green-600 text-white'
                         : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
                     }`}
                   >
@@ -482,16 +725,34 @@ export const LearningSession: React.FC<LearningSessionProps> = ({ words, userLev
            <div className="w-full max-w-xl mx-auto text-center space-y-8 animate-in fade-in slide-in-from-right-4">
               <h2 className="text-2xl font-bold text-white">Make a sentence with "{currentWord.word}"</h2>
               
-              <div className="flex justify-center">
-                <button 
+              <div className="flex flex-col items-center gap-4">
+                <button
                   onClick={isRecording ? stopRecording : startRecording}
                   disabled={loading || isStepComplete}
                   className={`w-24 h-24 rounded-full flex items-center justify-center transition-all ${isRecording ? 'bg-red-500 animate-pulse ring-8 ring-red-900/50' : 'bg-indigo-600 hover:bg-indigo-500 shadow-xl disabled:opacity-50 disabled:cursor-not-allowed'}`}
                 >
                   {loading ? <Loader2 className="w-8 h-8 text-white animate-spin" /> : isRecording ? <Square className="w-8 h-8 text-white fill-current" /> : <Mic className="w-8 h-8 text-white" />}
                 </button>
+
+                {/* Audio Level Indicator */}
+                {isRecording && (
+                  <div className="w-64 h-4 bg-slate-800 rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-green-500 via-yellow-500 to-red-500 transition-all duration-100"
+                      style={{ width: `${audioLevel}%` }}
+                    />
+                  </div>
+                )}
               </div>
-              <p className="text-slate-400">{isRecording ? "Listening..." : "Tap microphone to record"}</p>
+
+              <div className="text-center">
+                <p className="text-slate-400">{isRecording ? "Listening..." : "Tap microphone to record"}</p>
+                {isRecording && (
+                  <p className="text-sm text-slate-500 mt-1">
+                    {audioLevel < 5 ? "⚠️ Speak louder or move closer to mic" : audioLevel < 15 ? "📢 Speak up a bit more" : "✓ Good volume"}
+                  </p>
+                )}
+              </div>
 
               {speakingResult && (
                 <div className="bg-slate-800 rounded-xl p-6 text-left border border-slate-700 animate-in slide-in-from-bottom-4">

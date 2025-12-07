@@ -14,13 +14,15 @@ export interface WordSet {
   sourceCollectionId?: string; // ID of the Featured Collection if imported
 }
 
-export type EntryType = 'word' | 'sentence';
+export type EntryType = 'word' | 'sentence' | 'structure';
 export type Language = 'EN' | 'KR';
 
 export interface WordEntry {
   id: string;
   word: string;
   phonetic: string;
+  phoneticUS?: string; // US pronunciation (IPA)
+  phoneticUK?: string; // UK pronunciation (IPA)
   definitions: Definition[];
   fixedPhrases: string[];
   wordFamily: string[];

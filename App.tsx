@@ -1,10 +1,10 @@
 
 import React, { useState, useEffect } from 'react';
 import { WordEntry, WordSet, Language } from './types';
-import { lookupWord, buildSentence, generateTopicVocabulary } from './services/geminiService';
+import { lookupWord, buildSentence, generateTopicVocabulary, analyzeSentenceStructure, SentenceStructure, extractContentWords, getBaseForm, selectContextualDefinition } from './services/geminiService';
 import { WordDisplay } from './components/SlideRenderer';
 import { LearningSession } from './components/LearningSession';
-import { Search, Book, Library, Loader2, Sparkles, X, AlertCircle, Globe, Plus, Folder, FolderOpen, Trash2, PenTool, RefreshCw, GraduationCap, Languages, DownloadCloud, ChevronRight, Eye, CheckCircle2, ArrowRight, BrainCircuit } from 'lucide-react';
+import { Search, Book, Library, Loader2, Sparkles, X, AlertCircle, Globe, Plus, Folder, FolderOpen, Trash2, PenTool, RefreshCw, GraduationCap, Languages, DownloadCloud, ChevronRight, Eye, CheckCircle2, ArrowRight, BrainCircuit, ArrowRightLeft, Volume2, FolderInput, Lightbulb, Check, BookmarkPlus, Clock, FileText, ChevronLeft } from 'lucide-react';
 
 // Pre-defined Collections Configuration
 const FEATURED_COLLECTIONS = [
@@ -129,8 +129,106 @@ const PRESET_VOCABULARY: Record<string, Omit<WordEntry, 'id' | 'addedAt' | 'setI
   ]
 };
 
+// Compact Word Item Component for Notebook List View
+interface CompactWordItemProps {
+  entry: WordEntry;
+  showBilingual: boolean;
+  availableSets: WordSet[];
+  onDelete: (id: string) => void;
+  onMove: (wordId: string, targetSetId?: string) => void;
+}
+
+const CompactWordItem: React.FC<CompactWordItemProps> = ({ entry, showBilingual, availableSets, onDelete, onMove }) => {
+  const [isMoving, setIsMoving] = useState(false);
+  const language = entry.language || 'EN';
+  const currentSetName = availableSets.find(s => s.id === entry.setId)?.name || "Uncategorized";
+
+  // Get the first definition
+  const firstDef = entry.definitions[0];
+  if (!firstDef) return null;
+
+  return (
+    <div className="group relative p-4 rounded-xl bg-slate-800/30 border border-slate-700/50 hover:bg-slate-800/50 hover:border-slate-600 transition-all">
+      {/* Main Content */}
+      <div className="flex items-start justify-between gap-4">
+        <div className="flex-1 min-w-0">
+          {/* Line 1: Word (Part of Speech) */}
+          <div className="flex items-center gap-2 mb-2">
+            <h3 className="text-lg font-bold text-white">
+              {entry.word}
+            </h3>
+            <span className="text-xs px-2 py-0.5 rounded bg-slate-700 text-slate-300 font-bold uppercase shrink-0">
+              {firstDef.partOfSpeech}
+            </span>
+            <span className={`text-[10px] px-1.5 py-0.5 rounded border font-bold uppercase tracking-wider shrink-0 ${language === 'KR' ? 'bg-red-900/40 text-red-200 border-red-800' : 'bg-blue-900/40 text-blue-200 border-blue-800'}`}>
+              {language}
+            </span>
+          </div>
+
+          {/* Line 2: Definition (max 2 lines with ellipsis) */}
+          <p className="text-slate-300 text-sm line-clamp-2">
+            {firstDef.definitionVn}
+          </p>
+          {showBilingual && (
+            <p className="text-slate-500 text-xs italic mt-1 line-clamp-1">
+              {firstDef.definitionEn}
+            </p>
+          )}
+        </div>
+
+        {/* Action Buttons */}
+        <div className="flex items-center gap-2 shrink-0">
+          {/* Move Action */}
+          {availableSets.length > 0 && (
+            <div className="relative">
+              {isMoving ? (
+                <div className="flex items-center bg-slate-900 border border-slate-600 rounded-lg overflow-hidden animate-in fade-in zoom-in duration-200">
+                  <select
+                    className="bg-transparent text-xs text-white p-2 pr-8 outline-none appearance-none cursor-pointer w-32"
+                    value={entry.setId || ""}
+                    onChange={(e) => {
+                      onMove(entry.id, e.target.value || undefined);
+                      setIsMoving(false);
+                    }}
+                    autoFocus
+                    onBlur={() => setIsMoving(false)}
+                  >
+                    <option value="" className="bg-slate-800">Uncategorized</option>
+                    {availableSets.map(s => (
+                      <option key={s.id} value={s.id} className="bg-slate-800">{s.name}</option>
+                    ))}
+                  </select>
+                  <FolderInput className="w-3 h-3 absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                </div>
+              ) : (
+                <button
+                  onClick={() => setIsMoving(true)}
+                  className="p-2 text-slate-400 hover:text-indigo-400 hover:bg-slate-700 rounded-lg transition-colors opacity-0 group-hover:opacity-100"
+                  title="Move to Set"
+                >
+                  <ArrowRightLeft className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Delete Action */}
+          <button
+            onClick={() => onDelete(entry.id)}
+            className="p-2 text-slate-400 hover:text-red-400 hover:bg-red-950/30 rounded-lg transition-colors opacity-0 group-hover:opacity-100"
+            title="Remove from notebook"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const App: React.FC = () => {
   const [view, setView] = useState<'search' | 'notebook' | 'builder' | 'learning'>('search');
+  const [searchMode, setSearchMode] = useState<'search' | 'extract'>('search');
   const [searchQuery, setSearchQuery] = useState('');
   const [isSearching, setIsSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<WordEntry | null>(null);
@@ -148,10 +246,88 @@ const App: React.FC = () => {
   }, [targetLang]);
   
   // Sentence Builder State
+  const [builderMode, setBuilderMode] = useState<'build' | 'analyze'>('build');
   const [builderInput, setBuilderInput] = useState('');
   const [isBuilding, setIsBuilding] = useState(false);
   const [generatedResult, setGeneratedResult] = useState<WordEntry | null>(null);
   const [builderError, setBuilderError] = useState<string | null>(null);
+
+  // Sentence Analyzer State
+  const [paragraphInput, setParagraphInput] = useState('');
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [analyzedStructures, setAnalyzedStructures] = useState<SentenceStructure[] | null>(null);
+  const [analyzerError, setAnalyzerError] = useState<string | null>(null);
+  const [structureSetId, setStructureSetId] = useState<string>("");
+  const [savedStructures, setSavedStructures] = useState<Set<string>>(new Set());
+
+  // Query History State
+  interface QueryHistory {
+    input: string;
+    result: WordEntry | SentenceStructure[];
+    timestamp: number;
+    language: Language;
+  }
+
+  const [buildHistory, setBuildHistory] = useState<QueryHistory[]>(() => {
+    const saved = localStorage.getItem('lexivault_build_history');
+    return saved ? JSON.parse(saved) : [];
+  });
+
+  const [analyzeHistory, setAnalyzeHistory] = useState<QueryHistory[]>(() => {
+    const saved = localStorage.getItem('lexivault_analyze_history');
+    return saved ? JSON.parse(saved) : [];
+  });
+
+  // Dropdown visibility state
+  const [showBuildDropdown, setShowBuildDropdown] = useState(false);
+  const [showAnalyzeDropdown, setShowAnalyzeDropdown] = useState(false);
+
+  // Persist history to localStorage
+  useEffect(() => {
+    localStorage.setItem('lexivault_build_history', JSON.stringify(buildHistory));
+  }, [buildHistory]);
+
+  useEffect(() => {
+    localStorage.setItem('lexivault_analyze_history', JSON.stringify(analyzeHistory));
+  }, [analyzeHistory]);
+
+  // Reset page state when switching between views
+  useEffect(() => {
+    // Reset dictionary search state
+    if (view !== 'search') {
+      setSearchMode('search');
+      setSearchQuery('');
+      setSearchResult(null);
+      setError(null);
+      // Reset wizard state
+      setWizardText('');
+      setExtractedWords([]);
+      setWordDefinitions(new Map());
+      setSelectedWords(new Map());
+      setWizardTargetSetId('');
+      setIsExtracting(false);
+      setExtractionError(null);
+    }
+
+    // Reset builder/analyzer state
+    if (view !== 'builder') {
+      setBuilderMode('build');
+      setBuilderInput('');
+      setGeneratedResult(null);
+      setBuilderError(null);
+      setParagraphInput('');
+      setAnalyzedStructures(null);
+      setAnalyzerError(null);
+      setSavedStructures(new Set());
+      setShowBuildDropdown(false);
+      setShowAnalyzeDropdown(false);
+    }
+
+    // Reset learning mode state
+    if (view !== 'learning') {
+      setLearningBatch([]);
+    }
+  }, [view]);
 
   // Notebook Data
   const [notebook, setNotebook] = useState<WordEntry[]>(() => {
@@ -166,7 +342,7 @@ const App: React.FC = () => {
   });
 
   // Notebook View State
-  const [activeSetId, setActiveSetId] = useState<string | 'uncategorized'>('uncategorized');
+  const [activeSetId, setActiveSetId] = useState<string>('');
   const [isCreatingSet, setIsCreatingSet] = useState(false);
   const [newSetName, setNewSetName] = useState('');
   
@@ -178,6 +354,17 @@ const App: React.FC = () => {
   // Learning Mode State
   const [learningBatch, setLearningBatch] = useState<WordEntry[]>([]);
 
+  // Text Extraction State
+  const [wizardText, setWizardText] = useState('');
+  const [extractedWords, setExtractedWords] = useState<string[]>([]);
+  const [wordDefinitions, setWordDefinitions] = useState<Map<string, WordEntry | null>>(new Map());
+  const [selectedWords, setSelectedWords] = useState<Map<string, string>>(new Map()); // word -> selected definition ID
+  const [wizardTargetSetId, setWizardTargetSetId] = useState<string>('');
+  const [isExtracting, setIsExtracting] = useState(false);
+  const [extractionError, setExtractionError] = useState<string | null>(null);
+  const [showExtractSaveDropdown, setShowExtractSaveDropdown] = useState(false);
+  const [isCreatingSetInExtract, setIsCreatingSetInExtract] = useState(false);
+
   // Persistence
   useEffect(() => {
     localStorage.setItem('lexivault_notebook', JSON.stringify(notebook));
@@ -186,6 +373,30 @@ const App: React.FC = () => {
   useEffect(() => {
     localStorage.setItem('lexivault_sets', JSON.stringify(wordSets));
   }, [wordSets]);
+
+  // Auto-select first word set when entering Notebook view
+  useEffect(() => {
+    if (view === 'notebook' && !activeSetId && wordSets.length > 0) {
+      setActiveSetId(wordSets[0].id);
+    }
+  }, [view, wordSets]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Close extract save dropdown when clicking outside
+  useEffect(() => {
+    if (!showExtractSaveDropdown) return;
+
+    const handleClickOutside = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      if (!target.closest('.extract-save-dropdown-container')) {
+        setShowExtractSaveDropdown(false);
+        setIsCreatingSetInExtract(false);
+        setNewSetName('');
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [showExtractSaveDropdown]);
 
   // --- ACTIONS ---
 
@@ -236,12 +447,147 @@ const App: React.FC = () => {
       };
       
       setGeneratedResult(sentenceEntry);
-    } catch (err) {
+
+      // Add to history (keep only last 3 per language, update if same input exists)
+      const newHistory: QueryHistory = {
+        input: builderInput,
+        result: sentenceEntry,
+        timestamp: Date.now(),
+        language: targetLang
+      };
+      setBuildHistory(prev => {
+        // Filter history by language
+        const sameLangHistory = prev.filter(h => h.language === targetLang);
+        const otherLangHistory = prev.filter(h => h.language !== targetLang);
+
+        // Check if this input already exists in same language history
+        const existingIndex = sameLangHistory.findIndex(
+          h => h.input.trim().toLowerCase() === builderInput.trim().toLowerCase()
+        );
+
+        if (existingIndex !== -1) {
+          // Update existing entry and move to top
+          const updated = [...sameLangHistory];
+          updated.splice(existingIndex, 1);
+          return [newHistory, ...updated, ...otherLangHistory];
+        } else {
+          // Add new entry, keep only 3 per language
+          return [...[newHistory, ...sameLangHistory].slice(0, 3), ...otherLangHistory];
+        }
+      });
+    } catch (err: any) {
       console.error(err);
-      setBuilderError("Failed to generate sentence. Please try again.");
+
+      // Provide more specific error messages
+      let errorMessage = "Failed to generate sentence. Please try again.";
+
+      if (err?.error?.code === 503 || err?.error?.status === 'UNAVAILABLE') {
+        errorMessage = "The AI service is experiencing high demand. All available models were tried with multiple retries. Please wait 1-2 minutes and try again.";
+      } else if (err?.error?.code === 429 || err?.error?.status === 'RESOURCE_EXHAUSTED') {
+        errorMessage = "Rate limit reached. Please wait 1-2 minutes before trying again.";
+      } else if (err?.message?.includes("API Key")) {
+        errorMessage = "API key is missing or invalid. Please check your configuration.";
+      }
+
+      setBuilderError(errorMessage);
     } finally {
       setIsBuilding(false);
     }
+  };
+
+  const handleAnalyzeParagraph = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!paragraphInput.trim()) return;
+
+    setIsAnalyzing(true);
+    setAnalyzedStructures(null);
+    setAnalyzerError(null);
+    setSavedStructures(new Set());
+
+    try {
+      const structures = await analyzeSentenceStructure(paragraphInput, targetLang);
+      setAnalyzedStructures(structures);
+
+      // Add to history (keep only last 3 per language, update if same input exists)
+      const newHistory: QueryHistory = {
+        input: paragraphInput,
+        result: structures,
+        timestamp: Date.now(),
+        language: targetLang
+      };
+      setAnalyzeHistory(prev => {
+        // Filter history by language
+        const sameLangHistory = prev.filter(h => h.language === targetLang);
+        const otherLangHistory = prev.filter(h => h.language !== targetLang);
+
+        // Check if this input already exists in same language history
+        const existingIndex = sameLangHistory.findIndex(
+          h => h.input.trim().toLowerCase() === paragraphInput.trim().toLowerCase()
+        );
+
+        if (existingIndex !== -1) {
+          // Update existing entry and move to top
+          const updated = [...sameLangHistory];
+          updated.splice(existingIndex, 1);
+          return [newHistory, ...updated, ...otherLangHistory];
+        } else {
+          // Add new entry, keep only 3 per language
+          return [...[newHistory, ...sameLangHistory].slice(0, 3), ...otherLangHistory];
+        }
+      });
+    } catch (err: any) {
+      console.error(err);
+
+      let errorMessage = "Failed to analyze paragraph. Please try again.";
+
+      if (err?.error?.code === 503 || err?.error?.status === 'UNAVAILABLE') {
+        errorMessage = "The AI service is experiencing high demand. All models were tried with retries. Please wait 1-2 minutes and try again.";
+      } else if (err?.error?.code === 429 || err?.error?.status === 'RESOURCE_EXHAUSTED') {
+        errorMessage = "Rate limit reached. Please wait 1-2 minutes before trying again.";
+      }
+
+      setAnalyzerError(errorMessage);
+    } finally {
+      setIsAnalyzing(false);
+    }
+  };
+
+  const handleSaveStructure = (structure: SentenceStructure) => {
+    const structureEntry: WordEntry = {
+      id: Math.random().toString(36).substring(2, 9),
+      word: structure.pattern,
+      phonetic: '',
+      definitions: [{
+        id: Math.random().toString(36).substring(2, 9),
+        partOfSpeech: 'Structure',
+        definitionVn: structure.explanation,
+        definitionEn: structure.explanation,
+        example: structure.example
+      }],
+      fixedPhrases: [],
+      wordFamily: [],
+      type: 'structure',
+      language: targetLang,
+      addedAt: Date.now()
+    };
+
+    saveWord(structureEntry, structureSetId || undefined);
+    setSavedStructures(prev => new Set(prev).add(structure.pattern));
+  };
+
+  const loadFromBuildHistory = (history: QueryHistory) => {
+    setBuilderInput(history.input);
+    setGeneratedResult(history.result as WordEntry);
+    setBuilderError(null);
+    setShowBuildDropdown(false);
+  };
+
+  const loadFromAnalyzeHistory = (history: QueryHistory) => {
+    setParagraphInput(history.input);
+    setAnalyzedStructures(history.result as SentenceStructure[]);
+    setAnalyzerError(null);
+    setSavedStructures(new Set());
+    setShowAnalyzeDropdown(false);
   };
 
   const handleOpenPreview = async (collectionId: string) => {
@@ -328,6 +674,187 @@ const App: React.FC = () => {
     }
   };
 
+  // Text Extraction Handlers
+  const handleExtractWords = async () => {
+    if (!wizardText.trim()) return;
+
+    setIsExtracting(true);
+    setExtractionError(null);
+
+    try {
+      const words = await extractContentWords(wizardText, targetLang);
+      setExtractedWords(words);
+
+      // Fetch definitions for all words
+      const definitions = new Map<string, WordEntry | null>();
+      const autoSelections = new Map<string, string>(); // word -> best definition ID
+
+      for (const word of words) {
+        try {
+          let result: WordEntry | null = null;
+          let displayWord = word;
+
+          // Get base form and check if it's irregular plural
+          const { baseForm, isIrregularPlural } = await getBaseForm(word, targetLang);
+          const isInflected = baseForm !== word;
+
+          if (isInflected) {
+            console.log(`Word "${word}" has base form "${baseForm}", irregular plural: ${isIrregularPlural}`);
+
+            // For irregular plurals, try to look up the plural form directly first
+            if (isIrregularPlural) {
+              console.log(`Trying to look up irregular plural "${word}" directly...`);
+              result = await lookupWord(word, userLevel, targetLang);
+
+              if (result) {
+                // Found the plural form directly
+                displayWord = word;
+                console.log(`✓ Found irregular plural "${word}" with its own definition`);
+              } else {
+                // Plural form not found, fall back to base form
+                console.log(`Irregular plural "${word}" not found, trying base form "${baseForm}"`);
+                result = await lookupWord(baseForm, userLevel, targetLang);
+                if (result) {
+                  displayWord = word;
+                  result.word = displayWord;
+                  console.log(`⚠ Using base form definition for irregular plural "${word}"`);
+                }
+              }
+            } else {
+              // Not an irregular plural, try looking up base form first
+              result = await lookupWord(baseForm, userLevel, targetLang);
+
+              if (result) {
+                // Check part of speech
+                const firstDef = result.definitions[0];
+                const pos = firstDef?.partOfSpeech.toLowerCase() || '';
+                const isVerb = pos.includes('verb') || pos === 'v';
+                const isNoun = pos.includes('noun') || pos === 'n';
+
+                if (isVerb) {
+                  // For verbs, always use base form
+                  displayWord = baseForm;
+                  console.log(`✓ Using base form "${baseForm}" for verb`);
+                } else if (isNoun) {
+                  // For regular plural nouns (just -s/-es), use singular
+                  displayWord = baseForm;
+                  console.log(`✓ Using singular form "${baseForm}" for regular plural noun`);
+                } else {
+                  // For adjectives/adverbs, try to get exact form
+                  console.log(`Part of speech is "${pos}", trying exact form for "${word}"`);
+                  const exactResult = await lookupWord(word, userLevel, targetLang);
+                  if (exactResult) {
+                    result = exactResult;
+                    displayWord = word;
+                    console.log(`✓ Using exact form "${word}" for ${pos}`);
+                  } else {
+                    // Exact form not found, use base form but keep original word
+                    displayWord = word;
+                    console.log(`⚠ Exact form not found, using base form definition with original word "${word}"`);
+                  }
+                }
+
+                result.word = displayWord;
+              } else {
+                // Base form not found, try exact form
+                console.log(`Base form "${baseForm}" not found, trying exact form "${word}"`);
+                result = await lookupWord(word, userLevel, targetLang);
+                if (result) {
+                  console.log(`✓ Found exact form "${word}"`);
+                }
+              }
+            }
+          } else {
+            // Word is already in base form, just look it up
+            result = await lookupWord(word, userLevel, targetLang);
+            if (result) {
+              console.log(`✓ Found word "${word}" (already base form)`);
+            }
+          }
+
+          definitions.set(word, result);
+
+          // Auto-select the contextually relevant definition
+          if (result && result.definitions.length > 0) {
+            try {
+              const bestDefId = await selectContextualDefinition(
+                word,
+                wizardText,
+                result.definitions,
+                targetLang
+              );
+              if (bestDefId) {
+                autoSelections.set(word, bestDefId);
+                console.log(`✓ Auto-selected definition for "${word}"`);
+              }
+            } catch (err) {
+              console.error(`Failed to auto-select definition for "${word}":`, err);
+              // Fallback to first definition
+              autoSelections.set(word, result.definitions[0].id);
+            }
+          }
+        } catch (err) {
+          console.error(`Failed to lookup word "${word}":`, err);
+          definitions.set(word, null);
+        }
+      }
+
+      setWordDefinitions(definitions);
+      setSelectedWords(autoSelections); // Auto-select contextually relevant definitions
+    } catch (err: any) {
+      console.error(err);
+      let errorMessage = "Failed to extract words. Please try again.";
+      if (err?.error?.code === 503 || err?.error?.status === 'UNAVAILABLE') {
+        errorMessage = "The AI service is experiencing high demand. Please wait 1-2 minutes and try again.";
+      }
+      setExtractionError(errorMessage);
+    } finally {
+      setIsExtracting(false);
+    }
+  };
+
+  const toggleWordSelection = (word: string, definitionId: string) => {
+    const newSelected = new Map(selectedWords);
+    if (newSelected.get(word) === definitionId) {
+      newSelected.delete(word);
+    } else {
+      newSelected.set(word, definitionId);
+    }
+    setSelectedWords(newSelected);
+  };
+
+  const handleSaveExtractedWords = (targetSetId?: string) => {
+    const setId = targetSetId || wizardTargetSetId;
+    const wordsToSave: WordEntry[] = [];
+
+    selectedWords.forEach((defId, word) => {
+      const wordEntry = wordDefinitions.get(word);
+      if (wordEntry) {
+        const selectedDef = wordEntry.definitions.find(d => d.id === defId);
+        if (selectedDef) {
+          const entry: WordEntry = {
+            ...wordEntry,
+            definitions: [selectedDef],
+            addedAt: Date.now(),
+            setId: setId
+          };
+          wordsToSave.push(entry);
+        }
+      }
+    });
+
+    // Add all words to notebook
+    setNotebook(prev => [...wordsToSave, ...prev]);
+
+    // Reset wizard state and switch to notebook view
+    setExtractedWords([]);
+    setWordDefinitions(new Map());
+    setSelectedWords(new Map());
+    setWizardText('');
+    setActiveSetId(setId);
+    setView('notebook');
+  };
+
   const saveWord = (entry: WordEntry, targetSetId?: string) => {
     const newEntry = { 
       ...entry, 
@@ -407,17 +934,28 @@ const App: React.FC = () => {
   const handleCreateSet = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newSetName.trim()) return;
-    
+
     const newSet: WordSet = {
       id: Math.random().toString(36).substring(2, 9),
       name: newSetName.trim(),
       createdAt: Date.now()
     };
-    
+
     setWordSets([...wordSets, newSet]);
     setNewSetName('');
     setIsCreatingSet(false);
     setActiveSetId(newSet.id);
+  };
+
+  const createWordSet = (name: string): string => {
+    const newSet: WordSet = {
+      id: Math.random().toString(36).substring(2, 9),
+      name: name,
+      createdAt: Date.now()
+    };
+
+    setWordSets(prev => [...prev, newSet]);
+    return newSet.id;
   };
 
   const handleDeleteSet = (setId: string) => {
@@ -440,10 +978,7 @@ const App: React.FC = () => {
 
   // --- FILTERING ---
 
-  const filteredNotebook = notebook.filter(word => {
-    if (activeSetId === 'uncategorized') return !word.setId || !wordSets.find(s => s.id === word.setId);
-    return word.setId === activeSetId;
-  });
+  const filteredNotebook = activeSetId ? notebook.filter(word => word.setId === activeSetId) : [];
 
   const activePreviewCollection = FEATURED_COLLECTIONS.find(c => c.id === previewCollectionId);
   const isCollectionImported = (colId: string) => wordSets.some(s => s.sourceCollectionId === colId);
@@ -543,14 +1078,53 @@ const App: React.FC = () => {
         
         {view === 'search' && (
           <div className="flex flex-col items-center">
-            {/* Search Hero */}
-            <div className={`w-full transition-all duration-500 ease-out ${searchResult || error ? 'py-4' : 'py-12 md:py-20'}`}>
-              {!searchResult && !error && (
-                <div className="text-center mb-10">
-                  <h1 className="text-4xl md:text-5xl font-serif font-bold mb-4 bg-gradient-to-br from-indigo-200 via-white to-slate-400 bg-clip-text text-transparent">
-                    Expand your {targetLang === 'KR' ? 'Korean' : 'English'} lexicon
-                  </h1>
-                  <p className="text-slate-400 text-lg">Detailed definitions tailored to your level.</p>
+            {/* Mode Toggle */}
+            <div className="w-full max-w-2xl mx-auto mb-8">
+              <div className="flex bg-slate-900 p-1 rounded-xl border border-slate-700">
+                <button
+                  onClick={() => {
+                    setSearchMode('search');
+                    setSearchResult(null);
+                    setError(null);
+                  }}
+                  className={`flex-1 flex items-center justify-center gap-2 px-6 py-3 rounded-lg text-sm font-medium transition-all ${
+                    searchMode === 'search'
+                      ? 'bg-indigo-600 text-white shadow-lg'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Search className="w-4 h-4" />
+                  Search Word
+                </button>
+                <button
+                  onClick={() => {
+                    setSearchMode('extract');
+                    setSearchResult(null);
+                    setError(null);
+                  }}
+                  className={`flex-1 flex items-center justify-center gap-2 px-6 py-3 rounded-lg text-sm font-medium transition-all ${
+                    searchMode === 'extract'
+                      ? 'bg-indigo-600 text-white shadow-lg'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <FileText className="w-4 h-4" />
+                  Extract from Text
+                </button>
+              </div>
+            </div>
+
+            {/* Search Mode */}
+            {searchMode === 'search' && (
+              <>
+                {/* Search Hero */}
+                <div className={`w-full transition-all duration-500 ease-out ${searchResult || error ? 'py-4' : 'py-12 md:py-20'}`}>
+                  {!searchResult && !error && (
+                    <div className="text-center mb-10">
+                      <h1 className="text-4xl md:text-5xl font-serif font-bold mb-4 bg-gradient-to-br from-indigo-200 via-white to-slate-400 bg-clip-text text-transparent">
+                        Expand your {targetLang === 'KR' ? 'Korean' : 'English'} lexicon
+                      </h1>
+                      <p className="text-slate-400 text-lg">Detailed definitions tailored to your level.</p>
                   
                   {/* Mobile Level Selector */}
                   <div className="sm:hidden mt-4 inline-flex items-center gap-2 bg-slate-900 rounded-lg p-1 border border-slate-800">
@@ -670,12 +1244,290 @@ const App: React.FC = () => {
             {/* Result */}
             {searchResult && !isSearching && (
               <div className="w-full mt-4 animate-slide-up">
-                <WordDisplay 
-                  data={searchResult} 
+                <WordDisplay
+                  data={searchResult}
                   showBilingual={showBilingual}
                   availableSets={wordSets}
                   onSave={saveWord}
+                  onCreateSet={createWordSet}
                 />
+              </div>
+            )}
+              </>
+            )}
+
+            {/* Extract Mode */}
+            {searchMode === 'extract' && (
+              <div className="w-full max-w-7xl mx-auto">
+                <div className="text-center mb-8">
+                  <h1 className="text-4xl md:text-5xl font-serif font-bold mb-4 bg-gradient-to-br from-indigo-200 via-white to-slate-400 bg-clip-text text-transparent">
+                    Extract Vocabulary from Text
+                  </h1>
+                  <p className="text-slate-400 text-lg">Paste any text and we'll extract useful vocabulary words for you.</p>
+                </div>
+
+                {/* Side-by-side Layout */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {/* Left: Text Input */}
+                  <div className="space-y-4">
+                    <div className="bg-slate-900 border border-slate-700 rounded-xl p-6">
+                      <label className="block text-sm font-medium text-slate-300 mb-3 flex items-center gap-2">
+                        <FileText className="w-4 h-4" />
+                        Your Text
+                      </label>
+                      <textarea
+                        value={wizardText}
+                        onChange={(e) => setWizardText(e.target.value)}
+                        placeholder="Paste a paragraph, article, or any text here..."
+                        className="w-full h-96 p-4 bg-slate-800 border border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none text-slate-200 placeholder-slate-500 resize-none"
+                      />
+                    </div>
+
+                    {extractionError && (
+                      <div className="flex items-start gap-2 p-4 bg-red-900/20 border border-red-800 rounded-lg">
+                        <AlertCircle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+                        <p className="text-red-300 text-sm">{extractionError}</p>
+                      </div>
+                    )}
+
+                    <div className="flex justify-end">
+                      <button
+                        onClick={handleExtractWords}
+                        disabled={!wizardText.trim() || isExtracting}
+                        className="flex items-center gap-2 px-6 py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-bold shadow-lg shadow-indigo-900/20 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+                      >
+                        {isExtracting ? (
+                          <>
+                            <Loader2 className="w-5 h-5 animate-spin" />
+                            Extracting...
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="w-5 h-5" />
+                            Extract Words
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Right: Extracted Words */}
+                  <div className="space-y-4">
+                    <div className="bg-slate-900 border border-slate-700 rounded-xl p-4">
+                      <label className="block text-sm font-medium text-slate-300 flex items-center gap-2">
+                        <Sparkles className="w-4 h-4" />
+                        Extracted Words
+                        {extractedWords.length > 0 && (
+                          <span className="ml-auto text-indigo-400 font-bold">{extractedWords.length} found</span>
+                        )}
+                      </label>
+                    </div>
+
+                    {!extractedWords.length ? (
+                      <div className="bg-slate-900/50 border border-slate-700/50 rounded-xl p-6 h-96 flex items-center justify-center">
+                        <div className="text-center text-slate-500">
+                          <Lightbulb className="w-12 h-12 mx-auto mb-3 opacity-50" />
+                          <p className="text-sm">Extracted words will appear here</p>
+                        </div>
+                      </div>
+                    ) : (
+                  <div className="space-y-4">
+                    {isExtracting ? (
+                      <div className="flex flex-col items-center justify-center py-20">
+                        <Loader2 className="w-10 h-10 text-indigo-500 animate-spin mb-4" />
+                        <p className="text-white font-medium text-lg">Fetching definitions...</p>
+                        <p className="text-slate-500 text-sm mt-2">This may take a moment</p>
+                      </div>
+                    ) : (
+                      <>
+                        <div className="max-h-[600px] overflow-y-auto space-y-4 pr-2">
+                          {extractedWords.map((word, idx) => {
+                            const wordEntry = wordDefinitions.get(word);
+                            const selectedDefId = selectedWords.get(word);
+
+                            return (
+                              <div key={word} className="p-4 rounded-xl bg-slate-800/50 border border-slate-700/50">
+                                <div className="flex items-center gap-3 mb-3">
+                                  <span className="text-slate-500 font-mono text-xs w-6">{idx + 1}.</span>
+                                  <div className="flex-1">
+                                    <p className="font-bold text-white text-xl">{wordEntry?.word || word}</p>
+                                    {wordEntry?.phonetic && (
+                                      <span className="text-sm text-indigo-400 font-mono">
+                                        /{wordEntry.phonetic.replace(/\//g, '')}/
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {!wordEntry ? (
+                                  <p className="text-slate-500 text-sm ml-9">No definition found</p>
+                                ) : (
+                                  <div className="ml-9 space-y-2">
+                                    {wordEntry.definitions.map((def) => (
+                                      <button
+                                        key={def.id}
+                                        onClick={() => toggleWordSelection(word, def.id)}
+                                        className={`w-full text-left p-3 rounded-lg border transition-all ${
+                                          selectedDefId === def.id
+                                            ? 'bg-indigo-600/20 border-indigo-500 ring-2 ring-indigo-500/50'
+                                            : 'bg-slate-900/50 border-slate-700 hover:border-indigo-600/50 hover:bg-slate-800/50'
+                                        }`}
+                                      >
+                                        <div className="flex items-start gap-2">
+                                          <div className={`mt-1 w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                                            selectedDefId === def.id
+                                              ? 'bg-indigo-600 border-indigo-500'
+                                              : 'border-slate-600'
+                                          }`}>
+                                            {selectedDefId === def.id && <Check className="w-3 h-3 text-white" />}
+                                          </div>
+                                          <div className="flex-1">
+                                            <span className="inline-block px-2 py-0.5 rounded text-xs font-bold uppercase bg-slate-700 text-slate-300 mb-1">
+                                              {def.partOfSpeech}
+                                            </span>
+                                            <p className="text-slate-300 text-sm mb-1">{def.definitionVn}</p>
+                                            {showBilingual && (
+                                              <p className="text-slate-500 text-xs italic mb-1">{def.definitionEn}</p>
+                                            )}
+                                            {def.example && (
+                                              <p className="text-slate-400 text-xs italic mt-2">
+                                                "{def.example}"
+                                              </p>
+                                            )}
+                                          </div>
+                                        </div>
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <div className="flex gap-3 justify-between items-center bg-slate-800/80 backdrop-blur-sm border border-slate-700 rounded-xl p-4 shadow-lg mt-4">
+                          <button
+                            onClick={() => {
+                              setExtractedWords([]);
+                              setWordDefinitions(new Map());
+                              setSelectedWords(new Map());
+                              setWizardText('');
+                            }}
+                            className="px-4 py-2 text-sm font-medium text-slate-400 hover:text-white transition-colors"
+                          >
+                            Start Over
+                          </button>
+
+                          <div className="relative extract-save-dropdown-container">
+                            <button
+                              onClick={() => setShowExtractSaveDropdown(!showExtractSaveDropdown)}
+                              disabled={selectedWords.size === 0}
+                              className="flex items-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-bold shadow-lg shadow-indigo-900/20 disabled:opacity-50 disabled:cursor-not-allowed transition-all"
+                            >
+                              <CheckCircle2 className="w-5 h-5" />
+                              Add {selectedWords.size} Word{selectedWords.size !== 1 ? 's' : ''} to Notebook
+                            </button>
+
+                            {/* Word Set Selection Dropdown */}
+                            {showExtractSaveDropdown && (
+                              <div
+                                className="absolute right-0 bottom-full mb-2 w-64 bg-slate-800 border border-slate-700 rounded-xl shadow-2xl overflow-hidden z-50 animate-in slide-in-from-bottom-2"
+                                onMouseDown={(e) => e.preventDefault()}
+                              >
+                                {/* Existing Word Sets */}
+                                {wordSets.length > 0 && (
+                                  <div className="max-h-48 overflow-y-auto">
+                                    {wordSets.map(set => (
+                                      <button
+                                        key={set.id}
+                                        onClick={() => {
+                                          handleSaveExtractedWords(set.id);
+                                          setShowExtractSaveDropdown(false);
+                                        }}
+                                        className="w-full text-left px-4 py-2.5 hover:bg-slate-700 text-white text-sm transition-colors flex items-center gap-2"
+                                      >
+                                        <FolderInput className="w-4 h-4 text-slate-400" />
+                                        {set.name}
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {/* Divider */}
+                                {wordSets.length > 0 && (
+                                  <div className="border-t border-slate-700"></div>
+                                )}
+
+                                {/* Create New Set Option */}
+                                {!isCreatingSetInExtract ? (
+                                  <button
+                                    onClick={() => setIsCreatingSetInExtract(true)}
+                                    className="w-full text-left px-4 py-2.5 hover:bg-slate-700 text-indigo-300 text-sm font-medium transition-colors flex items-center gap-2"
+                                  >
+                                    <Plus className="w-4 h-4" />
+                                    Create new word set
+                                  </button>
+                                ) : (
+                                  <div className="p-3 bg-slate-900">
+                                    <input
+                                      autoFocus
+                                      type="text"
+                                      value={newSetName}
+                                      onChange={(e) => setNewSetName(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' && newSetName.trim()) {
+                                          const newSetId = createWordSet(newSetName.trim());
+                                          setNewSetName('');
+                                          handleSaveExtractedWords(newSetId);
+                                          setShowExtractSaveDropdown(false);
+                                          setIsCreatingSetInExtract(false);
+                                        } else if (e.key === 'Escape') {
+                                          setIsCreatingSetInExtract(false);
+                                          setNewSetName('');
+                                          setShowExtractSaveDropdown(false);
+                                        }
+                                      }}
+                                      placeholder="Word set name..."
+                                      className="w-full bg-slate-800 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white outline-none focus:ring-2 focus:ring-indigo-500 placeholder-slate-500 mb-2"
+                                    />
+                                    <div className="flex gap-2 justify-end">
+                                      <button
+                                        onClick={() => {
+                                          setIsCreatingSetInExtract(false);
+                                          setNewSetName('');
+                                        }}
+                                        className="px-3 py-1 text-xs text-slate-400 hover:text-white rounded transition-colors"
+                                      >
+                                        Cancel
+                                      </button>
+                                      <button
+                                        onClick={() => {
+                                          if (newSetName.trim()) {
+                                            const newSetId = createWordSet(newSetName.trim());
+                                            setNewSetName('');
+                                            handleSaveExtractedWords(newSetId);
+                                            setShowExtractSaveDropdown(false);
+                                            setIsCreatingSetInExtract(false);
+                                          }
+                                        }}
+                                        disabled={!newSetName.trim()}
+                                        className="px-3 py-1 text-xs bg-indigo-600 hover:bg-indigo-500 text-white rounded font-medium disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                                      >
+                                        Create & Save
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -685,51 +1537,277 @@ const App: React.FC = () => {
           <div className="max-w-3xl mx-auto">
             <div className="text-center mb-10 mt-10">
               <h1 className="text-4xl font-serif font-bold mb-4 bg-gradient-to-br from-indigo-200 via-white to-slate-400 bg-clip-text text-transparent">
-                {targetLang === 'KR' ? 'Korean' : 'English'} Sentence Builder
+                {targetLang === 'KR' ? 'Korean' : 'English'} Sentence Studio
               </h1>
-              <p className="text-slate-400">Enter keywords below to generate a natural sentence.</p>
+              <p className="text-slate-400 mb-4">Build sentences from keywords or analyze paragraphs for useful structures.</p>
+
+              {/* Mode Toggle */}
+              <div className="flex items-center justify-center gap-2 mb-4">
+                <button
+                  onClick={() => {
+                    setBuilderMode('build');
+                    setGeneratedResult(null);
+                    setBuilderError(null);
+                    setShowAnalyzeDropdown(false);
+                  }}
+                  className={`px-6 py-2 rounded-lg font-medium transition-all ${
+                    builderMode === 'build'
+                      ? targetLang === 'KR'
+                        ? 'bg-red-600 text-white shadow-lg'
+                        : 'bg-indigo-600 text-white shadow-lg'
+                      : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="w-4 h-4" />
+                    Build
+                  </div>
+                </button>
+                <button
+                  onClick={() => {
+                    setBuilderMode('analyze');
+                    setAnalyzedStructures(null);
+                    setAnalyzerError(null);
+                    setShowBuildDropdown(false);
+                  }}
+                  className={`px-6 py-2 rounded-lg font-medium transition-all ${
+                    builderMode === 'analyze'
+                      ? 'bg-purple-600 text-white shadow-lg'
+                      : 'bg-slate-800 text-slate-400 hover:bg-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <Lightbulb className="w-4 h-4" />
+                    Analyze
+                  </div>
+                </button>
+              </div>
+
               <div className={`mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs border ${targetLang === 'KR' ? 'bg-red-900/20 text-red-300 border-red-500/20' : 'bg-indigo-900/20 text-indigo-300 border-indigo-500/20'}`}>
                 <GraduationCap className="w-3.5 h-3.5" />
                 Target Level: <span className="font-bold">{userLevel}</span>
               </div>
             </div>
 
-            <form onSubmit={handleBuildSentence} className="mb-8">
-              <div className="relative">
-                <input
-                  type="text"
-                  value={builderInput}
-                  onChange={(e) => setBuilderInput(e.target.value)}
-                  placeholder="e.g. happy, run, quickly"
-                  className="w-full h-14 pl-6 pr-36 bg-slate-900 border border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none text-lg placeholder-slate-500 shadow-xl transition-all"
-                  autoFocus
-                />
-                <button
-                  type="submit"
-                  disabled={!builderInput.trim() || isBuilding}
-                  className={`absolute right-2 top-2 bottom-2 ${targetLang === 'KR' ? 'bg-red-700 hover:bg-red-600' : 'bg-indigo-600 hover:bg-indigo-500'} disabled:bg-slate-700 disabled:text-slate-500 text-white px-4 rounded-lg font-medium transition-colors flex items-center gap-2`}
-                >
-                  {isBuilding ? <Loader2 className="w-4 h-4 animate-spin" /> : (generatedResult ? <RefreshCw className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />)}
-                  {generatedResult ? 'Regenerate' : 'Generate'}
-                </button>
-              </div>
-              <p className="text-xs text-slate-500 mt-2 ml-2">Separate keywords with commas.</p>
-            </form>
+            {/* Builder Mode */}
+            {builderMode === 'build' && (
+              <>
+                <form onSubmit={handleBuildSentence} className="mb-8">
+                  <div className="relative">
+                    <textarea
+                      value={builderInput}
+                      onChange={(e) => setBuilderInput(e.target.value)}
+                      onFocus={() => setShowBuildDropdown(true)}
+                      onBlur={() => setTimeout(() => setShowBuildDropdown(false), 200)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                          e.preventDefault();
+                          handleBuildSentence(e);
+                        }
+                      }}
+                      placeholder="e.g. happy, run, quickly"
+                      className="w-full min-h-[80px] max-h-[200px] p-4 pb-14 bg-slate-900 border border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-transparent outline-none text-lg placeholder-slate-500 shadow-xl transition-all resize-y"
+                      autoFocus
+                    />
+                    <button
+                      type="submit"
+                      disabled={!builderInput.trim() || isBuilding}
+                      className={`absolute right-2 bottom-2 ${targetLang === 'KR' ? 'bg-red-700 hover:bg-red-600' : 'bg-indigo-600 hover:bg-indigo-500'} disabled:bg-slate-700 disabled:text-slate-500 text-white px-4 py-2 rounded-lg font-medium transition-colors flex items-center gap-2`}
+                    >
+                      {isBuilding ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          Generating...
+                        </>
+                      ) : (
+                        <>
+                          <RefreshCw className="w-4 h-4" />
+                          Generate
+                        </>
+                      )}
+                    </button>
 
-            {builderError && (
-              <div className="p-4 rounded-lg bg-red-950/30 border border-red-900/50 text-red-400 text-center mb-6">
-                {builderError}
-              </div>
+                    {/* Recent Queries Dropdown */}
+                    {showBuildDropdown && !builderInput.trim() && buildHistory.filter(h => h.language === targetLang).length > 0 && (
+                      <div className="absolute top-full left-0 right-0 mt-2 bg-slate-800 border border-slate-700 rounded-xl shadow-2xl overflow-hidden z-50 transition-all duration-200 ease-out">
+                        <div className="p-2">
+                          <div className="flex items-center gap-2 px-3 py-2 mb-1">
+                            <Clock className="w-3.5 h-3.5 text-slate-500" />
+                            <p className="text-xs text-slate-500 uppercase tracking-wider font-semibold">Recent</p>
+                          </div>
+                          {buildHistory.filter(h => h.language === targetLang).map((history, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => loadFromBuildHistory(history)}
+                              className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-slate-700 transition-colors group flex items-center gap-3"
+                            >
+                              <Sparkles className="w-4 h-4 text-slate-500 group-hover:text-indigo-400 shrink-0" />
+                              <p className="text-sm text-slate-300 group-hover:text-white truncate flex-1">
+                                {history.input}
+                              </p>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 mt-2 ml-2">Separate keywords with commas. Press Ctrl+Enter or Cmd+Enter to generate.</p>
+                </form>
+
+                {builderError && (
+                  <div className="p-4 rounded-lg bg-red-950/30 border border-red-900/50 text-red-400 text-center mb-6">
+                    {builderError}
+                  </div>
+                )}
+
+                {generatedResult && (
+                  <div className="animate-slide-up w-full">
+                    <WordDisplay
+                      data={generatedResult}
+                      availableSets={wordSets}
+                      onSave={saveWord}
+                      onCreateSet={createWordSet}
+                    />
+                  </div>
+                )}
+              </>
             )}
 
-            {generatedResult && (
-              <div className="animate-slide-up w-full">
-                <WordDisplay 
-                  data={generatedResult} 
-                  availableSets={wordSets}
-                  onSave={saveWord}
-                />
-              </div>
+            {/* Analyzer Mode */}
+            {builderMode === 'analyze' && (
+              <>
+                <form onSubmit={handleAnalyzeParagraph} className="mb-8">
+                  <div className="relative">
+                    <textarea
+                      value={paragraphInput}
+                      onChange={(e) => setParagraphInput(e.target.value)}
+                      onFocus={() => setShowAnalyzeDropdown(true)}
+                      onBlur={() => setTimeout(() => setShowAnalyzeDropdown(false), 200)}
+                      placeholder="Paste a paragraph or sentence to analyze its grammatical structures and collocations..."
+                      className="w-full min-h-[150px] p-6 bg-slate-900 border border-slate-700 rounded-xl focus:ring-2 focus:ring-purple-500 focus:border-transparent outline-none text-lg placeholder-slate-500 shadow-xl transition-all resize-y"
+                      autoFocus
+                    />
+
+                    {/* Recent Analyses Dropdown */}
+                    {showAnalyzeDropdown && !paragraphInput.trim() && analyzeHistory.filter(h => h.language === targetLang).length > 0 && (
+                      <div className="absolute top-full left-0 right-0 mt-2 bg-slate-800 border border-slate-700 rounded-xl shadow-2xl overflow-hidden z-50 transition-all duration-200 ease-out">
+                        <div className="p-2">
+                          <div className="flex items-center gap-2 px-3 py-2 mb-1">
+                            <Clock className="w-3.5 h-3.5 text-slate-500" />
+                            <p className="text-xs text-slate-500 uppercase tracking-wider font-semibold">Recent</p>
+                          </div>
+                          {analyzeHistory.filter(h => h.language === targetLang).map((history, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => loadFromAnalyzeHistory(history)}
+                              className="w-full text-left px-3 py-2.5 rounded-lg hover:bg-slate-700 transition-colors group flex items-center gap-3"
+                            >
+                              <Lightbulb className="w-4 h-4 text-slate-500 group-hover:text-purple-400 shrink-0" />
+                              <p className="text-sm text-slate-300 group-hover:text-white truncate flex-1">
+                                {history.input}
+                              </p>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex items-center justify-between mt-2">
+                    <p className="text-xs text-slate-500 ml-2">Enter any text to discover useful language patterns and structures.</p>
+                    <button
+                      type="submit"
+                      disabled={!paragraphInput.trim() || isAnalyzing}
+                      className="bg-purple-600 hover:bg-purple-500 disabled:bg-slate-700 disabled:text-slate-500 text-white px-6 py-2 rounded-lg font-medium transition-colors flex items-center gap-2"
+                    >
+                      {isAnalyzing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lightbulb className="w-4 h-4" />}
+                      {isAnalyzing ? 'Analyzing...' : 'Analyze'}
+                    </button>
+                  </div>
+                </form>
+
+                {analyzerError && (
+                  <div className="p-4 rounded-lg bg-red-950/30 border border-red-900/50 text-red-400 text-center mb-6">
+                    {analyzerError}
+                  </div>
+                )}
+
+                {analyzedStructures && analyzedStructures.length > 0 && (
+                  <div className="animate-slide-up w-full bg-slate-800 rounded-2xl shadow-xl border border-slate-700 overflow-hidden">
+                    <div className="p-8 space-y-6">
+                      <div className="flex items-center justify-between mb-2">
+                        <h3 className="text-sm font-bold uppercase tracking-wider text-purple-400 flex items-center gap-2">
+                          <Lightbulb className="w-4 h-4" /> Discovered Structures
+                        </h3>
+                        {wordSets.length > 0 && (
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs text-slate-500">Save to:</span>
+                            <select
+                              value={structureSetId}
+                              onChange={(e) => setStructureSetId(e.target.value)}
+                              className="text-xs bg-slate-900 border border-slate-700 rounded px-2 py-1 text-slate-300 outline-none cursor-pointer hover:border-purple-500"
+                            >
+                              <option value="">General</option>
+                              {wordSets.map(set => (
+                                <option key={set.id} value={set.id}>{set.name}</option>
+                              ))}
+                            </select>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="space-y-4">
+                        {analyzedStructures.map((structure, idx) => {
+                          const isSaved = savedStructures.has(structure.pattern);
+                          return (
+                            <div
+                              key={idx}
+                              className="p-6 rounded-xl bg-purple-900/10 border border-purple-800/30 hover:border-purple-700/50 transition-colors"
+                            >
+                              <div className="flex items-start gap-3">
+                                <span className="text-slate-500 font-mono text-sm font-bold opacity-50 shrink-0 mt-0.5">
+                                  0{idx + 1}
+                                </span>
+                                <div className="flex-1">
+                                  <div className="flex items-center gap-2 mb-2">
+                                    <span className="px-3 py-1 rounded-full bg-purple-600/20 border border-purple-500/30 text-purple-300 text-sm font-bold font-mono">
+                                      {structure.pattern}
+                                    </span>
+                                  </div>
+                                  <p className="text-slate-300 text-sm leading-relaxed mb-3">
+                                    {structure.explanation}
+                                  </p>
+                                  <div className="pl-4 border-l-2 border-purple-700/50">
+                                    <p className="text-xs text-slate-500 uppercase tracking-wider font-bold mb-1">
+                                      Example
+                                    </p>
+                                    <p className="text-slate-400 italic text-sm">
+                                      "{structure.example}"
+                                    </p>
+                                  </div>
+                                </div>
+                                <button
+                                  onClick={() => handleSaveStructure(structure)}
+                                  disabled={isSaved}
+                                  className={`shrink-0 p-2 rounded-lg transition-colors ${
+                                    isSaved
+                                      ? 'bg-green-900/30 text-green-400 cursor-default'
+                                      : 'bg-purple-600/20 hover:bg-purple-600/40 text-purple-300 hover:text-purple-200'
+                                  }`}
+                                  title={isSaved ? 'Saved to notebook' : 'Save to notebook'}
+                                >
+                                  {isSaved ? <Check className="w-4 h-4" /> : <BookmarkPlus className="w-4 h-4" />}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
@@ -784,17 +1862,6 @@ const App: React.FC = () => {
               )}
 
               <nav className="flex flex-col gap-1">
-                <button 
-                  onClick={() => setActiveSetId('uncategorized')}
-                  className={`flex items-center justify-between px-3 py-2 rounded-lg text-sm font-medium transition-colors ${activeSetId === 'uncategorized' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:bg-slate-900 hover:text-slate-200'}`}
-                >
-                  <div className="flex items-center gap-3">
-                    <FolderOpen className="w-4 h-4" />
-                    Uncategorized
-                  </div>
-                  <span className="text-xs opacity-50 bg-slate-800 px-2 py-0.5 rounded-full border border-slate-700">{notebook.filter(w => !w.setId || !wordSets.find(s => s.id === w.setId)).length}</span>
-                </button>
-                
                 {wordSets.map(set => (
                   <div key={set.id} className="group relative flex items-center">
                     <button 
@@ -824,13 +1891,13 @@ const App: React.FC = () => {
               <div className="mb-6 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
                  <div>
                     <h2 className="text-2xl font-serif font-bold text-white capitalize">
-                        {activeSetId === 'uncategorized' ? 'Uncategorized' : wordSets.find(s => s.id === activeSetId)?.name}
+                        {wordSets.find(s => s.id === activeSetId)?.name || 'Select a Word Set'}
                     </h2>
                     <span className="text-slate-500 text-sm">{filteredNotebook.length} entries</span>
                  </div>
-                 
-                 {activeSetId !== 'uncategorized' && filteredNotebook.length > 0 && (
-                    <button 
+
+                 {filteredNotebook.length > 0 && (
+                    <button
                       onClick={startLearning}
                       className="flex items-center gap-2 px-6 py-2 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white rounded-full font-bold shadow-lg shadow-indigo-900/40 transition-all transform hover:scale-105"
                     >
@@ -840,19 +1907,24 @@ const App: React.FC = () => {
                  )}
               </div>
               
-              {filteredNotebook.length === 0 ? (
+              {wordSets.length === 0 ? (
+                <div className="flex flex-col items-center justify-center py-20 text-slate-500 border border-dashed border-slate-800 rounded-2xl bg-slate-900/30">
+                  <Library className="w-12 h-12 mb-4 opacity-50" />
+                  <p className="text-lg font-medium">No word sets yet.</p>
+                  <p className="text-sm opacity-60">Create a word set to start organizing your vocabulary.</p>
+                </div>
+              ) : filteredNotebook.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-20 text-slate-500 border border-dashed border-slate-800 rounded-2xl bg-slate-900/30">
                   <Library className="w-12 h-12 mb-4 opacity-50" />
                   <p className="text-lg font-medium">This collection is empty.</p>
                   <p className="text-sm opacity-60">Go to Search to add new words.</p>
                 </div>
               ) : (
-                <div className="space-y-6">
+                <div className="space-y-3">
                   {filteredNotebook.map(entry => (
-                    <WordDisplay
+                    <CompactWordItem
                       key={entry.id}
-                      data={entry}
-                      isSavedMode={true}
+                      entry={entry}
                       showBilingual={showBilingual}
                       availableSets={wordSets}
                       onDelete={removeWord}
